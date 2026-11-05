@@ -509,7 +509,7 @@ func judgeInspect(f inspectFacts) []InspectItem {
 	if f.Net != nil {
 		lanOn, isolateOn := lanAccessConfigured(f.Ov)
 		failed := make([]model.NATCheck, 0, len(f.Net.NAT.Checks))
-		var isolate *model.NATCheck
+		var isolate, egress *model.NATCheck
 		for i := range f.Net.NAT.Checks {
 			c := f.Net.NAT.Checks[i]
 			if c.OK {
@@ -519,6 +519,15 @@ func judgeInspect(f inspectFacts) []InspectItem {
 				if isolateOn {
 					isolate = &c
 				}
+				continue
+			}
+			if c.Key == "egress" {
+				// 「设备出网」不等于「内网访问没有生效」：转发规则可能是好的，
+				// 只是全量设备的 DNS 没下发（设备本来用公共 DNS 时完全正常）。
+				// 混进下面那条结论，用户会看到「已开启，但还没真正生效」——
+				// 而他其实一切正常，只能对着这句话反复检查那个已经打开了的开关（真机反馈过）。
+				c.Warn = true
+				egress = &c
 				continue
 			}
 			if lanOn {
@@ -546,6 +555,17 @@ func judgeInspect(f inspectFacts) []InspectItem {
 				Key: "nat", Level: InspectOK,
 				Title:  "内网访问链路的各层检查都通过",
 				Detail: "转发规则、内核开关与出口网卡都符合当前配置。",
+			})
+		}
+		// 全量设备没下发 DNS：可能出问题、也可能完全没事（设备本来就用公共 DNS），
+		// 所以单列一条「待确认」，绝不并进上面那条「还没真正生效」里。
+		if egress != nil {
+			out = append(out, InspectItem{
+				Key: "egress", Level: InspectWarning,
+				Title:  "「在外上网也走家里」的设备没有下发 DNS",
+				Detail: egress.Detail,
+				Fix:    egress.Fix,
+				To:     "maintenance",
 			})
 		}
 		if isolate != nil {

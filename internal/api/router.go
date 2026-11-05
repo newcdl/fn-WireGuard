@@ -110,6 +110,9 @@ func (s *Server) mountAPI(r chi.Router) {
 		// NAS 系统网络自检与修复（只处理本应用造成的残留，不触碰系统设置）
 		r.Get("/system/network", s.handleNetworkCheck)
 		r.With(s.requirePerm(model.PermIfaceWrite)).Post("/system/network/repair", s.handleNetworkRepair)
+		// 总览上的「停止 / 启动 / 重启」：作用对象是本应用在这台 NAS 上的全部连接，
+		// 与 /system/network/* 同属系统级操作，权限点也用 iface.write。
+		r.With(s.requirePerm(model.PermIfaceWrite)).Post("/system/wireguard/{action}", s.handleWgControl)
 		r.With(s.requirePerm(model.PermIfaceWrite)).Post("/system/network/cleanup", s.handleNetworkCleanup)
 		// 清理「不是本应用创建的」WireGuard 网卡（疑似历史残留，需二次确认）
 		r.With(s.requirePerm(model.PermIfaceWrite)).Post("/system/network/foreign-interface/delete", s.handleDeleteForeignInterface)

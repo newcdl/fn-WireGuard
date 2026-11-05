@@ -183,8 +183,9 @@ func (s *Service) CheckNetwork(ctx context.Context) (*NetworkCheckResult, error)
 	return res, nil
 }
 
-// appNATChecks 生成内网访问链路中「应用层」的两项自检：
-// 开关是否打开、以及设备配置里的通行范围是否包含家里网段。
+// appNATChecks 生成内网访问链路中「应用层」的自检：开关是否打开、
+// 设备配置里的通行范围是否包含家里网段，以及（仅当有「在外上网也走家里」的设备时）
+// 它出网所需的 DNS 是否真的下发了。
 //
 // 网络层的四项（转发规则 / 内核转发 / 系统转发链 / 出口网卡）由数据面后端
 // 一并算出（见 wgback.natChecksLocked），这里只补应用层，并排在最前面。
@@ -212,6 +213,13 @@ func (s *Service) appNATChecks(ctx context.Context) []model.NATCheck {
 		if len(all) > 0 {
 			detail = fmt.Sprintf("已启用的连接「%s」都没有打开这个开关", strings.Join(all, "」、「"))
 			fix = "到「我的连接」把对应连接的「内网访问」开关打开"
+			// 这条连接上有「在外上网也走家里」的设备时必须说清后果不止内网：
+			// 它的上网流量也要经 NAS 转发，开关不开就只能访问 NAS 本身。
+			// 只说「访问不了家里其它设备」，用户会以为上网没事，去别处乱查。
+			if names := s.fullModePeerNames(ctx, ifaces); len(names) > 0 {
+				detail += fmt.Sprintf("；但 %s 用的是「在外上网也走家里」："+
+					"它的全部流量（含上网）都要经 NAS 转发，开关不开就只能访问 NAS 本身", strings.Join(names, "、"))
+			}
 		}
 		return append(checks, model.NATCheck{
 			Key: "switch", Label: "内网访问开关", OK: false, Detail: detail, Fix: fix,
@@ -228,10 +236,109 @@ func (s *Service) appNATChecks(ctx context.Context) []model.NATCheck {
 
 	home := s.homeLANSubnets(ctx)
 	clientOK, clientDetail := s.checkClientAllowedIPs(ctx, on, home)
-	return append(checks, model.NATCheck{
+	checks = append(checks, model.NATCheck{
 		Key: "client_ips", Label: "设备的通行范围", OK: clientOK, Detail: clientDetail,
 		Fix: "到「我的设备」重新生成该设备的二维码，用新配置重新导入设备",
 	})
+	if c, ok := s.fullModeEgressCheck(ctx, ifaces); ok {
+		checks = append(checks, c)
+	}
+	return checks
+}
+
+// fullModePeerNames 返回「在外上网也走家里」的那些设备的描述（形如「连接「wg0」上的 手机」）。
+func (s *Service) fullModePeerNames(ctx context.Context, ifaces []model.Interface) []string {
+	out := []string{}
+	for i := range ifaces {
+		it := &ifaces[i]
+		if !it.Enabled {
+			continue
+		}
+		peers, err := s.Store.ListPeers(ctx, it.ID)
+		if err != nil {
+			continue
+		}
+		names := []string{}
+		for j := range peers {
+			if peers[j].Enabled && peers[j].RouteMode == model.RouteModeFull {
+				names = append(names, describePeer(&peers[j]))
+			}
+		}
+		if len(names) > 0 {
+			out = append(out, fmt.Sprintf("连接「%s」上的%s", it.Name, peerListText(names)))
+		}
+	}
+	return out
+}
+
+// fullModeEgressCheck 检查「在外上网也走家里」的设备是否真的具备出网条件。
+//
+// 这些设备把全部流量送进隧道，而隧道能不能把流量送出去还取决于一件不在这几项里的
+// 事：有没有给设备下发 DNS。没下发时设备继续用当时所连网络（公共 WiFi、酒店）的
+// 解析服务器，而那个地址同样会被送进隧道、在 NAS 这边通常到不了 ——
+// 现象恰好是「家里能打开、外网上不去」，而「转发规则」「通行范围」两项都显示正常，
+// 用户只会去查路由器（真机反馈过）。只在这个模式被真正用到时才出这一项。
+func (s *Service) fullModeEgressCheck(ctx context.Context, ifaces []model.Interface) (model.NATCheck, bool) {
+	names := []string{}
+	needDNS := []string{}
+	dnsUsed := []string{}
+	for i := range ifaces {
+		it := &ifaces[i]
+		if !it.Enabled || !it.AllowLAN {
+			continue
+		}
+		peers, err := s.Store.ListPeers(ctx, it.ID)
+		if err != nil {
+			continue
+		}
+		full := []string{}
+		for j := range peers {
+			if peers[j].Enabled && peers[j].RouteMode == model.RouteModeFull {
+				full = append(full, describePeer(&peers[j]))
+			}
+		}
+		if len(full) == 0 {
+			continue
+		}
+		names = append(names, fmt.Sprintf("连接「%s」上的%s", it.Name, peerListText(full)))
+		if dns := s.clientDNS(ctx, it); len(dns) > 0 {
+			for _, d := range dns {
+				if !containsString(dnsUsed, d) {
+					dnsUsed = append(dnsUsed, d)
+				}
+			}
+		} else {
+			needDNS = append(needDNS, it.Name)
+		}
+	}
+	if len(names) == 0 {
+		return model.NATCheck{}, false
+	}
+	if len(needDNS) > 0 {
+		// 这一项刻意算「待确认」而不是「未通过」（Warn=true）：
+		// 服务端看不到设备手上到底是什么 DNS —— 设备若本来就用 223.5.5.5 这类公共 DNS，
+		// 上网完全正常；只有沿用所连网络（公共 WiFi、酒店、单位）的解析服务器时才会失败。
+		// 一律报成异常，就会在用户一切正常时天天挂着一条假警报，
+		// 而假警报一旦被学会忽略，这条链路真正出问题时也没人看了（真机反馈过）。
+		return model.NATCheck{
+			Key: "egress", Label: "设备出网", OK: false, Warn: true,
+			Detail: fmt.Sprintf("%s 使用「在外上网也走家里」，但连接「%s」没有给设备下发 DNS："+
+				"设备会继续用它当时的解析服务器。若那个地址在隧道里到不了（公共 WiFi、酒店、单位给的"+
+				"内网地址常是这样），现象就是「家里能打开、外网上不去」；设备本来就用 223.5.5.5 "+
+				"这类公共 DNS 时则不受影响",
+				strings.Join(names, "、"), strings.Join(needDNS, "、")),
+			Fix: "如果这台设备连上后确实出现「家里能打开、外网上不去」，按下面处理：" +
+				"到「我的连接」编辑该连接，在「域名解析服务器」填 223.5.5.5（或 119.29.29.29），" +
+				"并把「是否下发 DNS」设为「下发给设备」；也可以到「系统设置 → 内网域名」打开内网域名解析。" +
+				"改完到「我的设备」重新生成二维码，用新配置重新导入设备。" +
+				"设备上网一切正常的话，这一项可以不管",
+		}, true
+	}
+	return model.NATCheck{
+		Key: "egress", Label: "设备出网", OK: true,
+		Detail: fmt.Sprintf("%s 的上网流量会经 NAS 转发并改写源地址，DNS 由 %s 解析",
+			strings.Join(names, "、"), strings.Join(dnsUsed, "、")),
+	}, true
 }
 
 // checkClientAllowedIPs 检查设备的「通行范围」里是否真的包含家里网段。

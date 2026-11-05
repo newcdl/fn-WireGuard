@@ -130,6 +130,12 @@ func (s *Service) diagnoseInterfaceAccess(ctx context.Context, it *model.Interfa
 			details[hitScopeIsolate] = strings.Join(scopeOverlaps(scope, ownTunnel), "、")
 			hits[hitScopeIsolate] = append(hits[hitScopeIsolate], name)
 		case !it.AllowLAN && len(scopeOverlaps(scope, home)) > 0:
+			// 全量模式（「在外上网也走家里」）的设备连上网流量都依赖这条连接的
+			// 转发放行与源地址改写：结论必须点明「不止家里其它设备」，
+			// 否则用户看到「能连上 NAS」会以为这个开关开不开都一样（真机反馈过）。
+			if p.RouteMode == model.RouteModeFull {
+				details[hitScopeNeedsLAN] = "full"
+			}
 			hits[hitScopeNeedsLAN] = append(hits[hitScopeNeedsLAN], name)
 		}
 	}
@@ -184,6 +190,17 @@ func accessIssue(kind string, it *model.Interface, names []string, detail string
 			"设备访问同隧道内其它设备的流量会被隔离规则丢弃。", who, detail)
 		issue.Fix = "两者取一：要么关掉「设备之间互相隔离」，要么从通行范围里去掉隧道网段。"
 	case hitScopeNeedsLAN:
+		if detail == "full" {
+			// 全量设备：它的「上网」也走同一条路，只报「到不了家里其它设备」会让人
+			// 以为上网没问题，于是去查 DNS、查路由器，永远查不到这个开关上。
+			issue.Title = "设备要经 NAS 上网，但这条连接没打开内网访问"
+			issue.Detail = fmt.Sprintf("%s 用的是「在外上网也走家里」，所有流量（含上网）都要经 NAS 转发，"+
+				"但连接的「允许设备访问家里内网」是关的：本应用不会为它开启转发放行与源地址改写，"+
+				"结果只能访问 NAS 本身 —— 家里其它设备与外网都到不了。", who)
+			issue.Fix = "到「我的连接」把这条连接的「内网访问」开关打开：打开后设备的上网流量才会被转发出去，" +
+				"家里其它设备也才能访问。"
+			break
+		}
 		issue.Title = "设备允许访问家里内网，但这条连接没打开内网访问"
 		issue.Detail = fmt.Sprintf("%s 的通行范围含家里网段，但连接的「允许设备访问家里内网」是关的："+
 			"包能到达 NAS，却到不了家里的其它设备。", who)

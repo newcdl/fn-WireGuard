@@ -268,3 +268,42 @@ func TestDiagnoseAccessNoFalsePositives(t *testing.T) {
 		t.Fatalf("停用的连接不应产生结论，实际: %+v", got)
 	}
 }
+
+// TestDiagnoseAccessFullModeNeedsLanAccess 全量模式（「在外上网也走家里」）的出网
+// 同样依赖连接的「内网访问」：转发放行与源地址改写都由它建立。
+//
+// 结论只写「到不了家里其它设备」是不够的 —— 用户会以为上网没事，转去查 DNS、
+// 查路由器端口，而真正关着的开关就在另一个页面上（真机反馈「能访问家里的机器，
+// 就是上不了外网」）。
+func TestDiagnoseAccessFullModeNeedsLanAccess(t *testing.T) {
+	svc, _ := newTestEnv(t)
+	ctx := context.Background()
+	actor := service.Actor{Username: "tester"}
+	fixedHomeLAN(t, svc, "172.31.0.0/24")
+
+	lanOff := false
+	it, err := svc.CreateInterface(ctx, service.CreateInterfaceInput{
+		Name: "wg0", Addresses: []string{"10.10.0.1/24"}, Enabled: boolPtr(true), Autostart: boolPtr(true),
+		AllowLAN: &lanOff,
+	}, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreatePeer(ctx, service.PeerInput{
+		InterfaceID: it.ID, Name: "出差手机", GenerateKeys: true, AutoAddress: true,
+		RouteMode: model.RouteModeFull, Keepalive: 25, Enabled: boolPtr(true),
+	}, actor); err != nil {
+		t.Fatal(err)
+	}
+
+	issue := findAccessIssue(svc.DiagnoseAccess(ctx), "scope_needs_lan_access")
+	if issue == nil {
+		t.Fatalf("全量设备 + 内网访问关闭必须被诊断出来，实际: %+v", svc.DiagnoseAccess(ctx))
+	}
+	if !strings.Contains(issue.Detail, "外网") || !strings.Contains(issue.Detail, "出差手机") {
+		t.Fatalf("结论必须点名设备并说清「外网也到不了」，实际: %s", issue.Detail)
+	}
+	if !strings.Contains(issue.Fix, "内网访问") {
+		t.Fatalf("处理建议必须指向那个真正的开关，实际: %s", issue.Fix)
+	}
+}

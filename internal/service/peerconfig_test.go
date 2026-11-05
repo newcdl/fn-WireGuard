@@ -392,6 +392,121 @@ func reloadPeer(t *testing.T, svc *service.Service) model.Peer {
 	return peers[0]
 }
 
+// findNATCheck 从网络自检里取一项（找不到返回 nil）。
+func findNATCheck(t *testing.T, svc *service.Service, key string) *model.NATCheck {
+	t.Helper()
+	res, err := svc.CheckNetwork(context.Background())
+	if err != nil {
+		t.Fatalf("读取网络自检失败: %v", err)
+	}
+	for i := range res.NAT.Checks {
+		if res.NAT.Checks[i].Key == key {
+			return &res.NAT.Checks[i]
+		}
+	}
+	return nil
+}
+
+// TestFullModeOnlyIPv4AndPrerequisites 回归「在外上网也走家里」上不了外网的三处成因。
+//
+// 真机现象：设备选了这个模式，能访问家里的机器，但外网怎么都上不去。三条：
+//
+//  1. 通行范围里曾一并写入 ::/0。本机的隧道完全没有 IPv6 能力 —— 不分配 IPv6 隧道地址
+//     （nextFreeIP 只挑 IPv4）、不转发放行、也没有 NAT66（见 wgback.PlanNAT）。
+//     设备把全部 IPv6 流量塞进来后直接黑洞，而手机与多数应用优先走 IPv6，
+//     表现正是「家里能开、外网上不去」，设备侧还看不出任何原因。
+//  2. 这个模式的出网依赖连接的「内网访问」：转发放行与源地址改写都由它建立
+//     （见 wgback.syncNATLocked / PlanNAT）。开关关着时只能访问 NAS 本身。
+//  3. 也依赖给设备下发 DNS：没下发时设备继续用当时所连网络的解析服务器，
+//     而那个地址同样被送进隧道、在 NAS 这边到不了，域名一律解析失败。
+//
+// 后两条以前完全没有提示：配置照常生成、二维码看起来正常、诊断里「转发规则」还显示正常。
+func TestFullModeOnlyIPv4AndPrerequisites(t *testing.T) {
+	svc, _ := newTestEnv(t)
+	ctx := context.Background()
+	actor := service.Actor{Username: "tester", SrcIP: "127.0.0.1"}
+
+	// 模拟「只访问家里内网」预设建出来的连接：DNS 留空 + 不下发。
+	it, err := svc.CreateInterface(ctx, service.CreateInterfaceInput{
+		Name: "wg0", Addresses: []string{"10.10.0.1/24"}, Enabled: boolPtr(true), Autostart: boolPtr(true),
+		DNSMode: model.DNSModeOff,
+	}, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := svc.CreatePeer(ctx, service.PeerInput{
+		InterfaceID: it.ID, Name: "我的手机", GenerateKeys: true, AutoAddress: true,
+		RouteMode: model.RouteModeFull, Keepalive: 25, Enabled: boolPtr(true),
+	}, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := svc.PeerConfig(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ① 只下发 IPv4 默认路由
+	for _, a := range cfg.AllowedIPs {
+		if strings.Contains(a, ":") {
+			t.Fatalf("全量模式不应下发 IPv6 默认路由（隧道没有 IPv6 出口），实际: %v", cfg.AllowedIPs)
+		}
+	}
+	if len(cfg.AllowedIPs) != 1 || cfg.AllowedIPs[0] != "0.0.0.0/0" {
+		t.Fatalf("全量模式应只下发 0.0.0.0/0，实际: %v", cfg.AllowedIPs)
+	}
+	if strings.Contains(cfg.Conf, "::/0") {
+		t.Fatalf("生成出来的配置里不应出现 ::/0：\n%s", cfg.Conf)
+	}
+	// ② 没有下发 DNS → 必须在生成二维码这一步说清成因
+	if !strings.Contains(cfg.Warning, "没有下发 DNS") {
+		t.Fatalf("全量模式未下发 DNS 时必须提醒，实际: %q", cfg.Warning)
+	}
+	if !strings.Contains(cfg.Warning, "IPv6") {
+		t.Fatalf("必须说明隧道只承载 IPv4，实际: %q", cfg.Warning)
+	}
+	// ③ 诊断页也要有这一项，而且必须是「待确认」而不是「未通过」：
+	//    设备本来就用公共 DNS 时完全正常，报成异常会在一切正常时天天挂着一条假警报。
+	if c := findNATCheck(t, svc, "egress"); c == nil || c.OK || !c.Warn || !strings.Contains(c.Detail, "DNS") {
+		t.Fatalf("「设备出网」应作为待确认项报出缺少 DNS，实际: %+v", c)
+	}
+
+	// ④ 补上 DNS 并选择下发 → 提示与诊断项都恢复正常
+	if _, err := svc.UpdateInterface(ctx, it.ID, service.CreateInterfaceInput{
+		Name: it.Name, ListenPort: it.ListenPort, MTU: it.MTU,
+		Addresses: it.Addresses, DNS: []string{"223.5.5.5"}, DNSMode: model.DNSModeClient,
+		Enabled: boolPtr(true), Autostart: boolPtr(true),
+	}, actor); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := svc.PeerConfig(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cfg2.Warning, "没有下发 DNS") {
+		t.Fatalf("配好 DNS 之后不该再报这一条，实际: %q", cfg2.Warning)
+	}
+	if c := findNATCheck(t, svc, "egress"); c == nil || !c.OK {
+		t.Fatalf("DNS 配好后「设备出网」应为正常，实际: %+v", c)
+	}
+
+	// ⑤ 关掉「内网访问」：转发放行与源地址改写都不会建立，出网与内网一起失效。
+	//    结论必须点明「外网也到不了」，只说家里其它设备会让人去别处乱查。
+	if _, err := svc.SetLanAccess(ctx, it.ID, false, actor); err != nil {
+		t.Fatal(err)
+	}
+	cfg3, err := svc.PeerConfig(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cfg3.Warning, "内网访问") {
+		t.Fatalf("连接没开内网访问时必须提醒出网不成立，实际: %q", cfg3.Warning)
+	}
+	if c := findNATCheck(t, svc, "switch"); c == nil || c.OK || !strings.Contains(c.Detail, "在外上网也走家里") {
+		t.Fatalf("内网访问关闭时要说清全量设备的上网流量也一起失效，实际: %+v", c)
+	}
+}
+
 // TestDNSModeControlsPushedDNS 覆盖「是否下发 DNS」的真实行为。
 //
 //   - client（默认）：连接里填的 DNS 被写进设备配置；
