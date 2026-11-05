@@ -841,7 +841,9 @@ function openCreate() {
   }
   Object.assign(form, emptyForm())
   form.interface_id = ifaceFilter.value || interfaces.value[0].id
-  scenario.value = 'split'
+  // 与 peerPresets 的 key 对齐：此前写的是 'split'（设备场景里没有这个 key），
+  // 于是第一步既没有高亮任何场景、也看不出默认就是「只访问家里设备」。
+  scenario.value = 'lan'
   createStep.value = 0
   drawerVisible.value = true
 }

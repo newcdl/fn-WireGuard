@@ -331,6 +331,78 @@ func (s *Service) ToggleInterface(ctx context.Context, id int64, enabled bool, a
 	return s.reconcile(ctx)
 }
 
+// SetAllInterfacesEnabled 批量启用或停用全部连接（总览的「启动全部 / 停止全部」）。
+//
+// 语义与单条连接的开关完全一致：停用只是把期望态置为「不工作」，配置、设备与密钥都保留，
+// 随时能再启动。启动时顺带打开「开机自启」，与 ToggleInterface 保持同一个取舍 ——
+// 否则用户点完「启动」、NAS 一重启又变回停用，只会以为按钮没生效。
+func (s *Service) SetAllInterfacesEnabled(ctx context.Context, enabled bool, a Actor) (int, error) {
+	ifaces, err := s.Store.ListInterfaces(ctx)
+	if err != nil {
+		return 0, err
+	}
+	changed := 0
+	for i := range ifaces {
+		it := &ifaces[i]
+		if it.Enabled == enabled {
+			continue
+		}
+		it.Enabled = enabled
+		if enabled {
+			it.Autostart = true
+		}
+		if err := s.Store.UpdateInterface(ctx, it); err != nil {
+			return changed, err
+		}
+		changed++
+	}
+	action, note := "net.stop_all", "停止全部连接"
+	if enabled {
+		action, note = "net.start_all", "启动全部连接"
+	}
+	s.audit(ctx, a, action, "system", "", "", fmt.Sprint(changed), "ok", note)
+	return changed, s.reconcile(ctx)
+}
+
+// RestartAllInterfaces 按当前配置重建本应用创建的全部已启用连接（总览的「重启」）。
+//
+// 为什么不是「重新下发一遍」：那个动作是增量的（见 ReconcileNow），网卡对象有问题时
+// 它改不动 —— 而用户点「重启」，多半正是「配置都对、连接就是不工作」。
+// 所以先删掉本应用自己创建的网卡（只有本应用创建的那些，见 netstate.json），
+// 再让收敛按数据库把该有的重新建出来：网卡参数、设备、路由、转发规则都来自同一份期望态，
+// 不需要在重启路径里另写一套配置，也就不会与常规下发出现两套行为。
+//
+// 代价必须事前告知用户：上面的设备会断开几秒，WireGuard 客户端会自动重连。
+func (s *Service) RestartAllInterfaces(ctx context.Context, a Actor) ([]string, error) {
+	ifaces, err := s.Store.ListInterfaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	restarted := []string{}
+	for i := range ifaces {
+		it := &ifaces[i]
+		if !it.Enabled {
+			continue
+		}
+		if err := s.Core.DeleteInterface(ctx, it.Name); err != nil {
+			// 单条删不掉不阻塞其它连接：记录下来继续，最后统一由收敛对齐。
+			s.Log.Warn("重启连接时删除网卡失败", "name", it.Name, "err", err)
+			continue
+		}
+		restarted = append(restarted, it.Name)
+	}
+	if len(restarted) == 0 {
+		return nil, fmt.Errorf("没有已启用的连接可重启：请先到「我的连接」把连接启用")
+	}
+	if err := s.reconcile(ctx); err != nil {
+		// 删了却没能重建，是「网卡没了、连接也起不来」，必须原样报出来。
+		s.audit(ctx, a, "net.restart", "system", "", "", strings.Join(restarted, ","), "error", err.Error())
+		return restarted, err
+	}
+	s.audit(ctx, a, "net.restart", "system", "", "", strings.Join(restarted, ","), "ok", "按当前配置重建连接")
+	return restarted, nil
+}
+
 // SetLanAccess 一键切换「允许设备访问家里内网」。
 //
 // 单独开一个入口是为了让用户不必进编辑表单就能开启/关闭；

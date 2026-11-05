@@ -521,6 +521,16 @@ func (s *Service) PeerConfig(ctx context.Context, id int64) (*PeerConfigResult, 
 		}
 		warn += msg
 	}
+	// 「在外上网也走家里」的设备把全部流量送进隧道，而隧道能不能把流量送出去，
+	// 取决于另一个页面里的两件事（连接的内网访问、给设备下发的 DNS）。
+	// 这两条不满足时配置照常生成、设备也握得上手，但一定上不了网 ——
+	// 用户看到的只是「家里能打开、外网上不去」，而原因全在别处，不说他永远想不到。
+	if note := s.fullModeNote(ctx, it, p); note != "" {
+		if warn != "" {
+			warn += "；"
+		}
+		warn += note
+	}
 	// 设备拿到的 DNS 会是本机隧道地址时，必须说清「它只在连接期间可用」。
 	//
 	// 那个地址只有在隧道建立后才存在：断开后如果客户端没把 DNS 还原（直接退出客户端、
@@ -615,13 +625,60 @@ func firstIPv4Host(addrs []string) string {
 	return ""
 }
 
+// fullModeNote 返回「在外上网也走家里」那台设备的上网前置条件说明。
+//
+// 为什么必须在生成二维码这一步说出来：这个模式把设备**全部**流量送进隧道，
+// 而隧道能不能把流量送出去，取决于另一个页面里的两件事 ——
+// 连接是否打开了「内网访问」（转发放行与源地址改写都由它建立，见 wgback.PlanNAT）、
+// 以及是否给设备下发了 DNS。任一条不满足，配置照常生成、设备也握得上手，
+// 现象却只是「能打开家里的页面、外网上不去」，设备侧与连接列表里都看不出任何异常。
+//
+// 第三条（IPv6）不是缺陷而是当前边界：隧道只承载 IPv4，写进 ::/0 会让设备的
+// 全部 IPv6 连接直接断掉，所以只在说明里讲清，不静默。
+func (s *Service) fullModeNote(ctx context.Context, it *model.Interface, p *model.Peer) string {
+	if p.RouteMode != model.RouteModeFull {
+		return ""
+	}
+	notes := []string{}
+	if !it.AllowLAN {
+		notes = append(notes, fmt.Sprintf("这台设备的全部流量（含上网）都要经 NAS 转发，"+
+			"但连接「%s」的「内网访问」是关的：本应用不会为它开启转发与源地址改写，"+
+			"结果只能访问 NAS 本身，家里其它设备与外网都到不了。"+
+			"请到「我的连接」把「内网访问」打开", it.Name))
+	}
+	if len(s.clientDNS(ctx, it)) == 0 {
+		// 只能说「可能会」，不能说「一定」：设备若本来就用 223.5.5.5 这类公共 DNS，
+		// 全量模式下照样能解析（那个地址也经隧道转发得出去）。
+		notes = append(notes, "这份配置没有下发 DNS：设备会继续用它当时的解析服务器。"+
+			"如果那个地址在隧道里到不了（公共 WiFi、酒店、单位给的内网地址常是这样），"+
+			"就会出现「家里能打开、外网上不去」；设备本来就用公共 DNS 时则不受影响。"+
+			"要彻底避免：到连接的「域名解析服务器」填 223.5.5.5 这类地址，"+
+			"并把「是否下发 DNS」设为「下发给设备」（或打开「内网域名解析」），改完重新生成一次二维码")
+	}
+	notes = append(notes, "当前版本隧道只承载 IPv4：配置里的通行范围只写 0.0.0.0/0，IPv6 流量仍走设备原本的网络。"+
+		"（写成 ::/0 会让设备的全部 IPv6 连接直接断掉：本机不分配 IPv6 隧道地址、也不转发 IPv6）")
+	return strings.Join(notes, "；")
+}
+
 // clientAllowedIPs 生成客户端侧的通行范围（决定设备上哪些流量走隧道）。
 //
 // 这是「设备上网方式」的落地：只影响设备自身的配置，绝不改动 NAS 的路由。
 func (s *Service) clientAllowedIPs(ctx context.Context, it *model.Interface, p *model.Peer, extra []string) []string {
 	switch p.RouteMode {
 	case model.RouteModeFull:
-		return []string{"0.0.0.0/0", "::/0"}
+		// 只下发 IPv4 默认路由。「刻意不下发 ::/0」：本机的隧道目前完全没有 IPv6 能力
+		// —— 不分配 IPv6 隧道地址（nextFreeIP 只挑 IPv4）、不转发放行、也没有 NAT66
+		//（见 wgback.PlanNAT 里「IPv6 的转发放行后续版本再支持」）。
+		//
+		// 把 ::/0 写进设备配置的后果是：设备把**全部** IPv6 流量塞进隧道，
+		// 而隧道里既没有地址也没有出口 —— 表现为「能访问家里的 IPv4 设备，
+		// 但外网怎么都上不去」（手机与多数应用优先走 IPv6，遇到黑洞就卡住），
+		// 且设备侧看不出任何原因。宁可让 IPv6 继续走设备原本的网络（在生成配置时说明），
+		// 也不能下发一条必然黑洞的默认路由。
+		//
+		// TODO: 等 IPv6 转发放行与 NAT66 落地（natplan.go 目前明确跳过 IPv6）后，
+		// 改为「本连接有 IPv6 隧道地址且数据面支持 IPv6」时才追加 ::/0。
+		return []string{"0.0.0.0/0"}
 	case model.RouteModeCustom:
 		if len(p.ClientAllowedIPs) > 0 {
 			return wgconf.MergeCIDRs(p.ClientAllowedIPs)

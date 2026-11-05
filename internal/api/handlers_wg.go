@@ -4,8 +4,12 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 
 	"fnwg/internal/service"
 )
@@ -146,6 +150,46 @@ func (s *Server) handleApplyInterface(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"actions": actions})
+}
+
+// handleWgControl 总览上的「停止 / 启动 / 重启」。
+//
+// 三个动作作用的是同一个对象（本应用在这台 NAS 上创建的全部连接），
+// 所以合成一个入口而不是三套资源：前端只放一组按钮，后端也只校验一次权限点。
+// 参数不认识时明确报错，绝不「当成其中某一种」继续执行 ——
+// 静默按 stop 处理，会变成用户点错一下、全家的设备一起掉线。
+func (s *Server) handleWgControl(w http.ResponseWriter, r *http.Request) {
+	switch action := chi.URLParam(r, "action"); action {
+	case "start", "stop":
+		n, err := s.svc.SetAllInterfacesEnabled(r.Context(), action == "start", actorOf(r))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		msg := fmt.Sprintf("已停止 %d 条连接：设备已断开，配置与密钥都保留，随时可以再启动", n)
+		if action == "start" {
+			msg = fmt.Sprintf("已启动 %d 条连接：设备会在几秒内自动重连", n)
+		}
+		if n == 0 {
+			msg = "当前没有处于运行状态的连接，不需要停止"
+			if action == "start" {
+				msg = "所有连接本来就在运行，不需要启动"
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"message": msg, "affected": n})
+	case "restart":
+		names, err := s.svc.RestartAllInterfaces(r.Context(), actorOf(r))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"message":  fmt.Sprintf("已重建 %d 条连接（%s）：设备会在几秒内自动重连", len(names), strings.Join(names, "、")),
+			"affected": len(names),
+		})
+	default:
+		writeErr(w, http.StatusBadRequest, "不支持的操作「"+action+"」：只能是 start、stop 或 restart")
+	}
 }
 
 func (s *Server) handleRevealInterfaceKey(w http.ResponseWriter, r *http.Request) {

@@ -401,6 +401,36 @@ func TestJudgeInspectKeepsRealNatProblem(t *testing.T) {
 	}
 }
 
+// TestJudgeInspectEgressIsWarningNotNatFailure 回归真机反馈：设备选了「在外上网也走家里」、
+// 连接又没有下发 DNS 时，报告里出现的是
+// 「「允许设备访问家里内网」已开启，但还没真正生效」——
+// 用户一切正常（设备本来就用公共 DNS），只能对着这句话反复检查那个已经打开的开关。
+//
+// 正确做法：单列一条「待确认」，且转发规则本身仍判为正常。
+func TestJudgeInspectEgressIsWarningNotNatFailure(t *testing.T) {
+	f := goodFacts()
+	f.Net.NAT.Checks = append(f.Net.NAT.Checks, model.NATCheck{
+		Key: "egress", Label: "设备出网", OK: false, Warn: true,
+		Detail: "连接「wg0」没有给设备下发 DNS", Fix: "把「是否下发 DNS」设为「下发给设备」",
+	})
+
+	items := judgeInspect(f)
+	it, ok := itemOf(items, "egress")
+	if !ok {
+		t.Fatalf("应单独给出「设备出网」这条待确认项，实际: %v", keysOf(items))
+	}
+	if it.Level != InspectWarning {
+		t.Fatalf("应当是待确认（warning）而不是异常，实际: %s", it.Level)
+	}
+	if it.Title != "「在外上网也走家里」的设备没有下发 DNS" {
+		t.Fatalf("标题不能说成「内网访问还没生效」，实际: %s", it.Title)
+	}
+	// 转发规则本身是好的：那条结论必须保持正常，否则问题的方向就被带偏了。
+	if nat, ok := itemOf(items, "nat"); !ok || nat.Level != InspectOK {
+		t.Fatalf("转发规则正常时「内网访问」那条仍应是正常，实际: %+v", nat)
+	}
+}
+
 func keysOf(items []InspectItem) []string {
 	out := make([]string, 0, len(items))
 	for _, it := range items {

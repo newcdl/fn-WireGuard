@@ -1247,9 +1247,13 @@ func (b *linuxBackend) natChecksLocked(st model.NATStatus) []model.NATCheck {
 			Fix:    "按上面的原因处理后本应用每 10 秒会自动重试，也可点「立即应用」马上重试一次",
 		})
 	case active:
+		// 顺带说明「设备经这条连接上网也由同一条规则转发」：两者共用同一条
+		// 转发放行与源地址改写，用户看到这一项正常却上不了外网时，
+		// 才知道该往 DNS / 设备侧查，而不是继续怀疑转发规则。
 		checks = append(checks, model.NATCheck{
 			Key: "rules", Label: "转发规则", OK: true,
-			Detail: fmt.Sprintf("已下发：%s → 出口 %s（已做源地址改写）",
+			Detail: fmt.Sprintf("已下发：%s → 出口 %s（已做源地址改写）；"+
+				"使用「在外上网也走家里」的设备，上网流量同样由这条规则转发",
 				strings.Join(st.Sources, "、"), strings.Join(st.WANs, "、")),
 		})
 	default:

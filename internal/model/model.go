@@ -588,6 +588,12 @@ type NATCheck struct {
 	Label string `json:"label"`
 	// OK 表示该项通过。
 	OK bool `json:"ok"`
+	// Warn 表示「没通过，但不是故障」：这类项要展示出来让人确认一眼，
+	// 却不能当成异常报出去。典型例子是「全量模式没有下发 DNS」——
+	// 设备若本来就用公共 DNS，照样能上网；若用的是当时所连网络的解析服务器，
+	// 才会解析失败。服务端无法判断哪一种，只能给出「待确认」。
+	// 判据写在数据面/服务层（谁知道这层的语义就由谁标），体检按它分档。
+	Warn bool `json:"warn,omitempty"`
 	// Detail 是实测到的具体情况。
 	Detail string `json:"detail"`
 	// Fix 是未通过时的处置建议（可为空）。

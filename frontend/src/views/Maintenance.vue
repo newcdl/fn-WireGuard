@@ -186,6 +186,9 @@
             <el-tag v-else-if="natFailed.length" size="small" type="danger" effect="plain">
               {{ natFailed.length }} 项未通过
             </el-tag>
+            <el-tag v-else-if="natWarn.length" size="small" type="warning" effect="plain">
+              {{ natWarn.length }} 项待确认
+            </el-tag>
             <el-tag v-else-if="net" size="small" type="success" effect="plain">全部通过</el-tag>
           </div>
 
@@ -194,12 +197,14 @@
           </div>
           <div v-if="!net?.nat?.checks?.length" class="fnwg-hint">暂无数据，点击上方「立即体检」。</div>
           <div v-for="c in net?.nat?.checks || []" :key="c.key" class="fnwg-nat-check">
+            <!-- 「待确认」与「未通过」必须分开显示：前者可能完全没事（例如全量设备本来就用公共 DNS），
+                 一律标红会让用户在一切正常时反复检查一个已经打开了的开关。 -->
             <el-tag
               size="small"
-              :type="c.ok ? 'success' : lanOn ? 'danger' : 'info'"
+              :type="c.ok ? 'success' : c.warn ? 'warning' : lanOn ? 'danger' : 'info'"
               effect="plain"
             >
-              {{ c.ok ? '通过' : lanOn ? '未通过' : '未启用' }}
+              {{ c.ok ? '通过' : c.warn ? '待确认' : lanOn ? '未通过' : '未启用' }}
             </el-tag>
             <div class="fnwg-nat-check-body">
               <strong>{{ c.label }}</strong>
@@ -395,7 +400,8 @@ const repairing = ref(false)
 const reconciling = ref(false)
 const removingForeign = ref('')
 
-const natFailed = computed(() => (net.value?.nat?.checks || []).filter((c) => !c.ok))
+const natFailed = computed(() => (net.value?.nat?.checks || []).filter((c) => !c.ok && !c.warn))
+const natWarn = computed(() => (net.value?.nat?.checks || []).filter((c) => !c.ok && c.warn))
 const accessIssues = computed(() => net.value?.access_issues || [])
 
 /**

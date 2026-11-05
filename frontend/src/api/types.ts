@@ -353,6 +353,11 @@ export interface NATCheck {
   key: string
   label: string
   ok: boolean
+  /**
+   * 「没通过，但不是故障」：只提示一声让人确认，不当成异常。
+   * 例：全量模式没有下发 DNS —— 设备本来用公共 DNS 时完全正常，服务端看不到它手上的设置。
+   */
+  warn?: boolean
   detail: string
   fix?: string
 }

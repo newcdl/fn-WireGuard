@@ -47,6 +47,57 @@
       </div>
     </div>
 
+    <!--
+      WireGuard 运行状态与总控。
+      以前要让卡住的隧道恢复，只能去「我的连接」逐条开关、或干脆重启整台 NAS；
+      放这里是因为「连不上」时用户第一眼看的就是总览。
+      每个动作的代价都写在按钮下方：在视频会议里点「停止」，代价是全家设备立刻断开。
+    -->
+    <div v-if="overview && overview.interface_count > 0" class="fnwg-card" style="margin-bottom: 12px">
+      <div class="fnwg-card-head">
+        <div>
+          <strong>WireGuard 运行状态</strong>
+          <span class="fnwg-card-desc">停止只是把连接放下来：配置、设备与密钥都保留，随时能再启动</span>
+        </div>
+        <el-tag size="small" :type="wgState.type" effect="plain">{{ wgState.text }}</el-tag>
+      </div>
+      <div class="fnwg-wg-status">
+        正在运行的连接：{{ overview.interface_up }} / {{ overview.interface_count }}
+        <template v-if="overview.peer_count">· 设备 {{ onlineCount }} / {{ peerCount }} 台在线</template>
+      </div>
+      <div class="fnwg-wg-actions">
+        <el-button
+          size="small"
+          :loading="wgBusy === 'start'"
+          :disabled="!canWrite || !!wgBusy"
+          @click="wgAction('start')"
+        >
+          启动全部
+        </el-button>
+        <el-button
+          size="small"
+          :loading="wgBusy === 'stop'"
+          :disabled="!canWrite || !!wgBusy || !overview.interface_up"
+          @click="wgAction('stop')"
+        >
+          停止全部
+        </el-button>
+        <el-button
+          type="primary"
+          size="small"
+          :loading="wgBusy === 'restart'"
+          :disabled="!canWrite || !!wgBusy || !overview.interface_up"
+          @click="wgAction('restart')"
+        >
+          重启连接
+        </el-button>
+      </div>
+      <div class="fnwg-hint">
+        「重启连接」按当前配置把网卡重新建出来（不是改配置）：设备会断开几秒后自动重连，
+        适合「配置都对、但就是连不上」的情况；只是改了配置想让它生效，用「我的连接」里的「立即应用」即可。
+      </div>
+    </div>
+
     <!-- 新手引导：没有任何连接时出现 -->
     <div v-if="overview && overview.interface_count === 0" class="fnwg-card fnwg-onboarding">
       <div class="fnwg-onboarding-title">三步就能在外网连回家</div>
@@ -307,7 +358,8 @@ import TopologyGraph from '@/components/TopologyGraph.vue'
 import ItemCard from '@/components/ItemCard.vue'
 import { allHelpGroups } from '@/constants/fields'
 import { useBreakpoint } from '@/composables/useBreakpoint'
-import { useSystemHealth } from '@/composables/useSystemHealth'
+import { refreshSystemHealth, useSystemHealth } from '@/composables/useSystemHealth'
+import { useSession } from '@/stores/session'
 import { useTheme } from '@/composables/useTheme'
 import { useRealtime } from '@/stores/realtime'
 import { formatBytes, formatRate, timeAgo } from '@/utils/format'
@@ -336,6 +388,53 @@ const helpGroups = allHelpGroups
 
 // 系统状态统一由全局健康源提供（顶栏、系统维护与本页同源）
 const { issues, errors } = useSystemHealth()
+
+// ---------------------------------------------------------------- WireGuard 总控
+const session = useSession()
+const canWrite = computed(() => session.can('iface.write'))
+
+// 三个动作互斥：并发点会把「启动」和「停止」交叉执行，结果取决于是谁最后落到库里。
+const wgBusy = ref<'' | 'start' | 'stop' | 'restart'>('')
+
+const wgState = computed(() => {
+  const up = overview.value?.interface_up ?? 0
+  const total = overview.value?.interface_count ?? 0
+  if (!total) return { text: '未创建连接', type: 'info' as const }
+  if (!up) return { text: '已全部停止', type: 'warning' as const }
+  if (up < total) return { text: '部分连接在运行', type: 'warning' as const }
+  return { text: '运行中', type: 'success' as const }
+})
+
+async function wgAction(action: 'start' | 'stop' | 'restart') {
+  if (action !== 'start') {
+    // 这两个动作会真的打断用户手上的事（视频通话、远程桌面、正在下载），
+    // 必须先说清代价再确认，不能点一下就执行。
+    const text =
+      action === 'stop'
+        ? '停止后所有设备会立即断开（视频通话、远程桌面都会中断）。配置、设备与密钥都保留，随时可以再启动。确认停止？'
+        : '重启会按当前配置重建网卡，已连接的设备会断开几秒后自动重连。确认继续？'
+    try {
+      await ElMessageBox.confirm(text, action === 'stop' ? '停止全部连接' : '重启连接', {
+        type: 'warning',
+        confirmButtonText: action === 'stop' ? '停止' : '重启',
+        cancelButtonText: '取消',
+      })
+    } catch {
+      return
+    }
+  }
+  wgBusy.value = action
+  try {
+    const res = await api.post<{ message: string }>(`/system/wireguard/${action}`)
+    ElMessage.success(res.message)
+    // 概览与体检同源刷新：否则点完按钮，顶栏与上面的「系统状态」还停在旧结论上。
+    await Promise.all([load(), refreshSystemHealth()])
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    wgBusy.value = ''
+  }
+}
 
 function goMaintenance() {
   router.push({ name: 'maintenance' })
@@ -513,6 +612,19 @@ onUnmounted(() => {
 .fnwg-stat-sub {
   font-size: 14px;
   opacity: 0.6;
+}
+
+.fnwg-wg-status {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  margin: 6px 0 10px;
+}
+
+.fnwg-wg-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
 }
 
 .fnwg-onboarding {
